@@ -971,7 +971,7 @@ static void lurch_pep_devicelist_event_handler(JabberStream * js_p, const char *
   omemo_devicelist * dl_in_p = (void *) 0;
 
   uname = lurch_util_uname_strip(purple_account_get_username(purple_connection_get_account(js_p->gc)));
-  if (!strncmp(uname, from, strnlen(uname, JABBER_MAX_LEN_BARE))) {
+  if (!g_strcmp0(uname, from)) {
     //own devicelist is dealt with in own handler
     lurch_pep_own_devicelist_request_handler(js_p, from, items_p);
     goto cleanup;
