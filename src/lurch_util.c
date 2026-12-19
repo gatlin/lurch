@@ -157,32 +157,134 @@ cleanup:
   return printable;
 }
 
+#define PUBSUB_OWNER_XMLNS PUBSUB_XMLNS "#owner"
+#define PUBSUB_ERRORS_XMLNS PUBSUB_XMLNS "#errors"
+#define FORM_TYPE_PUBLISH_OPTIONS PUBSUB_XMLNS "#publish-options"
+#define FORM_TYPE_NODE_CONFIG PUBSUB_XMLNS "#node_config"
+
+typedef enum {
+  LURCH_PEP_PUBLISH_W_OPTIONS,   // first try, the node might be configured differently
+  LURCH_PEP_PUBLISH_RECONFIGURED, // with options again, after trying to reconfigure the node
+  LURCH_PEP_PUBLISH_WO_OPTIONS   // last resort, e.g. for servers without publish-options
+} lurch_pep_publish_stage;
+
+typedef struct {
+  xmlnode * publish_node_p;
+  lurch_pep_publish_stage stage;
+} lurch_pep_publish_state;
+
+static void lurch_util_pep_publish_send(JabberStream * js_p, lurch_pep_publish_state * state_p);
+
+static void lurch_util_pep_publish_state_destroy(lurch_pep_publish_state * state_p) {
+  xmlnode_free(state_p->publish_node_p);
+  g_free(state_p);
+}
+
 /**
- * Callback for the IQ sent by lurch_util_pep_publish() that logs the server's answer.
+ * Creates a submitted data form that sets the 'open' access model, so that contacts without a presence subscription
+ * can fetch the item as well, as XEP-0384 requires.
+ */
+static xmlnode * lurch_util_pep_open_access_form_create(const char * form_type) {
+  xmlnode * form_node_p = xmlnode_new("x");
+  xmlnode * field_node_p = (void *) 0;
+
+  xmlnode_set_namespace(form_node_p, "jabber:x:data");
+  xmlnode_set_attrib(form_node_p, "type", "submit");
+
+  field_node_p = xmlnode_new_child(form_node_p, "field");
+  xmlnode_set_attrib(field_node_p, "var", "FORM_TYPE");
+  xmlnode_set_attrib(field_node_p, "type", "hidden");
+  xmlnode_insert_data(xmlnode_new_child(field_node_p, "value"), form_type, -1);
+
+  field_node_p = xmlnode_new_child(form_node_p, "field");
+  xmlnode_set_attrib(field_node_p, "var", "pubsub#access_model");
+  xmlnode_insert_data(xmlnode_new_child(field_node_p, "value"), "open", -1);
+
+  return form_node_p;
+}
+
+/**
+ * Callback for the node configuration IQ. Failing to reconfigure is not final, so the publish is retried either way.
+ */
+static void lurch_util_pep_configure_cb(JabberStream * js_p, const char * from, JabberIqType type, const char * id,
+                                        xmlnode * packet_p, gpointer data_p) {
+  lurch_pep_publish_state * state_p = (lurch_pep_publish_state *) data_p;
+
+  (void) from;
+  (void) packet_p;
+
+  purple_debug_info("lurch", "%s: configuring node %s %s (%s)\n", __func__,
+                    xmlnode_get_attrib(state_p->publish_node_p, "node"),
+                    type == JABBER_IQ_RESULT ? "was successful" : "failed", id);
+
+  state_p->stage = LURCH_PEP_PUBLISH_RECONFIGURED;
+  lurch_util_pep_publish_send(js_p, state_p);
+}
+
+/**
+ * Sets the 'open' access model on an existing node, as the publish options are only applied when the node is created.
+ */
+static void lurch_util_pep_configure_send(JabberStream * js_p, lurch_pep_publish_state * state_p) {
+  JabberIq * jiq_p = jabber_iq_new(js_p, JABBER_IQ_SET);
+  xmlnode * pubsub_node_p = (void *) 0;
+  xmlnode * configure_node_p = (void *) 0;
+
+  pubsub_node_p = xmlnode_new_child(jiq_p->node, PUBSUB_NODE_NAME);
+  xmlnode_set_namespace(pubsub_node_p, PUBSUB_OWNER_XMLNS);
+  configure_node_p = xmlnode_new_child(pubsub_node_p, "configure");
+  xmlnode_set_attrib(configure_node_p, "node", xmlnode_get_attrib(state_p->publish_node_p, "node"));
+  xmlnode_insert_child(configure_node_p, lurch_util_pep_open_access_form_create(FORM_TYPE_NODE_CONFIG));
+
+  jabber_iq_set_callback(jiq_p, lurch_util_pep_configure_cb, state_p);
+  jabber_iq_send(jiq_p);
+}
+
+/**
+ * Callback for the IQ sent by lurch_util_pep_publish_send(). Retries if the publish options could not be applied, and
+ * logs the final answer.
  */
 static void lurch_util_pep_publish_cb(JabberStream * js_p, const char * from, JabberIqType type, const char * id,
                                       xmlnode * packet_p, gpointer data_p) {
+  lurch_pep_publish_state * state_p = (lurch_pep_publish_state *) data_p;
+  const char * node = xmlnode_get_attrib(state_p->publish_node_p, "node");
+  xmlnode * error_node_p = (void *) 0;
   char * packet_str = (void *) 0;
 
-  (void) js_p;
   (void) from;
-  (void) data_p;
 
-  if (type == JABBER_IQ_ERROR) {
-    if (packet_p) {
-      packet_str = xmlnode_to_str(packet_p, (void *) 0);
-    }
-    purple_debug_error("lurch", "%s: publish %s failed: %s\n", __func__, id, packet_str ? packet_str : "(no answer)");
+  if (type != JABBER_IQ_ERROR) {
+    purple_debug_info("lurch", "%s: publish %s was successful\n", __func__, id);
     goto cleanup;
   }
 
-  purple_debug_info("lurch", "%s: publish %s was successful\n", __func__, id);
+  error_node_p = packet_p ? xmlnode_get_child(packet_p, "error") : (void *) 0;
+
+  if (state_p->stage == LURCH_PEP_PUBLISH_W_OPTIONS
+      && error_node_p && xmlnode_get_child_with_namespace(error_node_p, "precondition-not-met", PUBSUB_ERRORS_XMLNS)) {
+    purple_debug_info("lurch", "%s: node %s is configured differently, reconfiguring it (%s)\n", __func__, node, id);
+    lurch_util_pep_configure_send(js_p, state_p);
+    return;
+  }
+
+  if (state_p->stage != LURCH_PEP_PUBLISH_WO_OPTIONS) {
+    purple_debug_info("lurch", "%s: publishing to node %s with the open access model failed, contacts without a presence "
+                      "subscription might not be able to fetch it, retrying without publish options (%s)\n", __func__, node, id);
+    state_p->stage = LURCH_PEP_PUBLISH_WO_OPTIONS;
+    lurch_util_pep_publish_send(js_p, state_p);
+    return;
+  }
+
+  if (packet_p) {
+    packet_str = xmlnode_to_str(packet_p, (void *) 0);
+  }
+  purple_debug_error("lurch", "%s: publish %s failed: %s\n", __func__, id, packet_str ? packet_str : "(no answer)");
 
 cleanup:
   g_free(packet_str);
+  lurch_util_pep_publish_state_destroy(state_p);
 }
 
-void lurch_util_pep_publish(JabberStream * js_p, xmlnode * publish_node_p) {
+static void lurch_util_pep_publish_send(JabberStream * js_p, lurch_pep_publish_state * state_p) {
   JabberIq * jiq_p = (void *) 0;
   xmlnode * pubsub_node_p = (void *) 0;
 
@@ -190,12 +292,27 @@ void lurch_util_pep_publish(JabberStream * js_p, xmlnode * publish_node_p) {
 
   pubsub_node_p = xmlnode_new_child(jiq_p->node, PUBSUB_NODE_NAME);
   xmlnode_set_namespace(pubsub_node_p, PUBSUB_XMLNS);
-  xmlnode_insert_child(pubsub_node_p, publish_node_p);
+  // a copy, as the IQ is freed when it is sent, and a retry needs the node again
+  xmlnode_insert_child(pubsub_node_p, xmlnode_copy(state_p->publish_node_p));
 
-  jabber_iq_set_callback(jiq_p, lurch_util_pep_publish_cb, (void *) 0);
+  if (state_p->stage != LURCH_PEP_PUBLISH_WO_OPTIONS) {
+    xmlnode_insert_child(xmlnode_new_child(pubsub_node_p, "publish-options"),
+                         lurch_util_pep_open_access_form_create(FORM_TYPE_PUBLISH_OPTIONS));
+  }
+
+  jabber_iq_set_callback(jiq_p, lurch_util_pep_publish_cb, state_p);
 
   // the IQ is freed when it is sent
   purple_debug_info("lurch", "%s: publishing to node %s (%s)\n", __func__,
-                    xmlnode_get_attrib(publish_node_p, "node"), xmlnode_get_attrib(jiq_p->node, "id"));
+                    xmlnode_get_attrib(state_p->publish_node_p, "node"), xmlnode_get_attrib(jiq_p->node, "id"));
   jabber_iq_send(jiq_p);
+}
+
+void lurch_util_pep_publish(JabberStream * js_p, xmlnode * publish_node_p) {
+  lurch_pep_publish_state * state_p = g_new0(lurch_pep_publish_state, 1);
+
+  state_p->publish_node_p = publish_node_p;
+  state_p->stage = LURCH_PEP_PUBLISH_W_OPTIONS;
+
+  lurch_util_pep_publish_send(js_p, state_p);
 }

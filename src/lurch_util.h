@@ -74,7 +74,12 @@ void lurch_util_axc_log_func(int level, const char * msg, size_t len, void * use
  * Publishes a PEP item by sending the IQ directly.
  * Use this instead of jabber_pep_publish(), which silently drops the item unless the server's own JID advertises PEP.
  * Many servers (e.g. Prosody 0.11+) only advertise it on the account's JID, as XEP-0163 specifies since version 1.2.
- * The server's answer is logged via the callback.
+ *
+ * Asks for the 'open' access model using publish options, so that contacts without a presence subscription can fetch
+ * the item, as XEP-0384 requires. If an existing node is configured differently, it is reconfigured and the publish
+ * retried. If publishing with options fails otherwise, e.g. because the server does not support them, the item is
+ * published without them as a last resort.
+ * The server's final answer is logged via the callback.
  *
  * @param js_p The JabberStream to send the IQ on.
  * @param publish_node_p The <publish> node. It is inserted into the IQ, which frees it, like with jabber_pep_publish().

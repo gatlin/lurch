@@ -49,24 +49,62 @@ int __wrap_purple_prefs_get_int(const char * pref_name) {
 }
 
 /**
- * The mock asserts the function was called, checks the IQ's type and its <pubsub> element, checks the publish node's
- * name via 'node' and its item's ID via 'item_id', and calls the IQ's callback with a mocked answer type and packet.
+ * Returns the value of the pubsub#access_model field of a data form, or "" if there is no form or field.
+ * g_free() when done.
+ */
+static char * form_access_model(xmlnode * form_node_p) {
+    if (!form_node_p) {
+        return g_strdup("");
+    }
+    for (xmlnode * field_node_p = xmlnode_get_child(form_node_p, "field"); field_node_p; field_node_p = xmlnode_get_next_twin(field_node_p)) {
+        if (!g_strcmp0(xmlnode_get_attrib(field_node_p, "var"), "pubsub#access_model")) {
+            return xmlnode_get_data(xmlnode_get_child(field_node_p, "value"));
+        }
+    }
+    return g_strdup("");
+}
+
+/**
+ * The mock asserts the function was called and checks the IQ's type. It handles two kinds of IQs:
+ * A publish, checking via 'action' that it is "publish", via 'node' the publish node's name, via 'item_id' its item's
+ * ID, and via 'access_model' the access model in the publish options, or "" without any.
+ * A node configuration, checking via 'action' that it is "configure", via 'node' the node's name, via 'item_id' that it
+ * is "", and via 'access_model' the access model that is set.
+ * Then it calls the IQ's callback with a mocked answer type and packet.
  */
 void __wrap_jabber_iq_send(JabberIq * iq_p) {
     function_called();
 
     assert_int_equal(iq_p->type, JABBER_IQ_SET);
 
+    const char * action = (void *) 0;
+    const char * node = (void *) 0;
+    const char * item_id = "";
+    xmlnode * form_node_p = (void *) 0;
+
     xmlnode * pubsub_node_p = xmlnode_get_child_with_namespace(iq_p->node, "pubsub", "http://jabber.org/protocol/pubsub");
-    assert_non_null(pubsub_node_p);
+    if (pubsub_node_p) {
+        action = "publish";
+        xmlnode * publish_node_p = xmlnode_get_child(pubsub_node_p, "publish");
+        node = xmlnode_get_attrib(publish_node_p, "node");
+        item_id = xmlnode_get_attrib(xmlnode_get_child(publish_node_p, "item"), "id");
+        xmlnode * options_node_p = xmlnode_get_child(pubsub_node_p, "publish-options");
+        form_node_p = options_node_p ? xmlnode_get_child_with_namespace(options_node_p, "x", "jabber:x:data") : (void *) 0;
+    } else {
+        pubsub_node_p = xmlnode_get_child_with_namespace(iq_p->node, "pubsub", "http://jabber.org/protocol/pubsub#owner");
+        assert_non_null(pubsub_node_p);
+        action = "configure";
+        xmlnode * configure_node_p = xmlnode_get_child(pubsub_node_p, "configure");
+        node = xmlnode_get_attrib(configure_node_p, "node");
+        form_node_p = xmlnode_get_child_with_namespace(configure_node_p, "x", "jabber:x:data");
+    }
 
-    xmlnode * publish_node_p = xmlnode_get_child(pubsub_node_p, "publish");
-    const char * node = xmlnode_get_attrib(publish_node_p, "node");
+    char * access_model = form_access_model(form_node_p);
+    check_expected(action);
     check_expected(node);
-
-    xmlnode * item_node_p = xmlnode_get_child(publish_node_p, "item");
-    const char * item_id = xmlnode_get_attrib(item_node_p, "id");
     check_expected(item_id);
+    check_expected(access_model);
+    g_free(access_model);
 
     assert_non_null(iq_p->callback);
     JabberIqType answer_type = mock_type(JabberIqType);
@@ -74,6 +112,20 @@ void __wrap_jabber_iq_send(JabberIq * iq_p) {
     iq_p->callback(iq_p->js, (void *) 0, answer_type, iq_p->id, answer_p, iq_p->callback_data);
 
     jabber_iq_free(iq_p);
+}
+
+/**
+ * Sets up the expectations for one IQ sent via the __wrap_jabber_iq_send() mock and the answer it gets.
+ */
+static void expect_iq(const char * action, const char * node, const char * item_id, const char * access_model,
+                      JabberIqType answer_type, xmlnode * answer_p) {
+    expect_function_call(__wrap_jabber_iq_send);
+    expect_string(__wrap_jabber_iq_send, action, action);
+    expect_string(__wrap_jabber_iq_send, node, node);
+    expect_string(__wrap_jabber_iq_send, item_id, item_id);
+    expect_string(__wrap_jabber_iq_send, access_model, access_model);
+    will_return(__wrap_jabber_iq_send, answer_type);
+    will_return(__wrap_jabber_iq_send, answer_p);
 }
 
 char * __wrap_purple_base16_encode_chunked(const guchar *data, gsize len) {
@@ -226,38 +278,39 @@ static void test_lurch_util_fp_get_printable_invalid(void ** state) {
     assert_null(lurch_util_fp_get_printable((void *) &"fake non-null pointer"));
 }
 
+#define DL_NODE "eu.siacs.conversations.axolotl.devicelist"
+#define BUNDLE_NODE "eu.siacs.conversations.axolotl.bundles:4223"
+
 /**
- * Sends the PEP item in a pubsub IQ of type set and logs the server's success answer as info.
+ * Sends the PEP item in a pubsub IQ of type set, asking for the open access model, and logs the server's success
+ * answer as info.
  */
 static void test_lurch_util_pep_publish_result(void ** state) {
     (void) state;
 
     JabberStream fake_js = {.next_id = 1}; // needed so an iq can be created
     xmlnode * publish_node_p = xmlnode_from_str(
-        "<publish node='eu.siacs.conversations.axolotl.devicelist'>"
+        "<publish node='" DL_NODE "'>"
           "<item id='current'><list xmlns='eu.siacs.conversations.axolotl'><device id='4223'/></list></item>"
         "</publish>", -1);
 
     expect_function_call(__wrap_purple_debug_info);
-    expect_function_call(__wrap_jabber_iq_send);
-    expect_string(__wrap_jabber_iq_send, node, "eu.siacs.conversations.axolotl.devicelist");
-    expect_string(__wrap_jabber_iq_send, item_id, "current");
-    will_return(__wrap_jabber_iq_send, JABBER_IQ_RESULT);
-    will_return(__wrap_jabber_iq_send, NULL);
+    expect_iq("publish", DL_NODE, "current", "open", JABBER_IQ_RESULT, NULL);
     expect_function_call(__wrap_purple_debug_info);
 
     lurch_util_pep_publish(&fake_js, publish_node_p);
 }
 
 /**
- * Logs an error in case the server answers the publish with an error.
+ * Retries without publish options if publishing with them fails, e.g. because the server does not support them, and
+ * logs an error in case the server answers that with an error as well.
  */
 static void test_lurch_util_pep_publish_error(void ** state) {
     (void) state;
 
     JabberStream fake_js = {.next_id = 1}; // needed so an iq can be created
     xmlnode * publish_node_p = xmlnode_from_str(
-        "<publish node='eu.siacs.conversations.axolotl.bundles:4223'>"
+        "<publish node='" BUNDLE_NODE "'>"
           "<item id='current'><bundle xmlns='eu.siacs.conversations.axolotl'/></item>"
         "</publish>", -1);
     xmlnode * error_iq_p = xmlnode_from_str(
@@ -266,12 +319,99 @@ static void test_lurch_util_pep_publish_error(void ** state) {
         "</error></iq>", -1);
 
     expect_function_call(__wrap_purple_debug_info);
-    expect_function_call(__wrap_jabber_iq_send);
-    expect_string(__wrap_jabber_iq_send, node, "eu.siacs.conversations.axolotl.bundles:4223");
-    expect_string(__wrap_jabber_iq_send, item_id, "current");
-    will_return(__wrap_jabber_iq_send, JABBER_IQ_ERROR);
-    will_return(__wrap_jabber_iq_send, error_iq_p);
+    expect_iq("publish", BUNDLE_NODE, "current", "open", JABBER_IQ_ERROR, error_iq_p);
+    expect_function_call(__wrap_purple_debug_info);
+    expect_function_call(__wrap_purple_debug_info);
+    expect_iq("publish", BUNDLE_NODE, "current", "", JABBER_IQ_ERROR, error_iq_p);
     expect_function_call(__wrap_purple_debug_error);
+
+    lurch_util_pep_publish(&fake_js, publish_node_p);
+
+    xmlnode_free(error_iq_p);
+}
+
+/**
+ * Retries without publish options in case the server does not answer, and logs success if that works.
+ */
+static void test_lurch_util_pep_publish_wo_options(void ** state) {
+    (void) state;
+
+    JabberStream fake_js = {.next_id = 1}; // needed so an iq can be created
+    xmlnode * publish_node_p = xmlnode_from_str(
+        "<publish node='" BUNDLE_NODE "'>"
+          "<item id='current'><bundle xmlns='eu.siacs.conversations.axolotl'/></item>"
+        "</publish>", -1);
+
+    expect_function_call(__wrap_purple_debug_info);
+    expect_iq("publish", BUNDLE_NODE, "current", "open", JABBER_IQ_ERROR, NULL);
+    expect_function_call(__wrap_purple_debug_info);
+    expect_function_call(__wrap_purple_debug_info);
+    expect_iq("publish", BUNDLE_NODE, "current", "", JABBER_IQ_RESULT, NULL);
+    expect_function_call(__wrap_purple_debug_info);
+
+    lurch_util_pep_publish(&fake_js, publish_node_p);
+}
+
+/**
+ * Reconfigures a node that already exists with another access model, then publishes with the options again.
+ */
+static void test_lurch_util_pep_publish_reconfigure(void ** state) {
+    (void) state;
+
+    JabberStream fake_js = {.next_id = 1}; // needed so an iq can be created
+    xmlnode * publish_node_p = xmlnode_from_str(
+        "<publish node='" DL_NODE "'>"
+          "<item id='current'><list xmlns='eu.siacs.conversations.axolotl'><device id='4223'/></list></item>"
+        "</publish>", -1);
+    xmlnode * error_iq_p = xmlnode_from_str(
+        "<iq type='error'><error type='cancel'>"
+          "<conflict xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/>"
+          "<precondition-not-met xmlns='http://jabber.org/protocol/pubsub#errors'/>"
+        "</error></iq>", -1);
+
+    expect_function_call(__wrap_purple_debug_info);
+    expect_iq("publish", DL_NODE, "current", "open", JABBER_IQ_ERROR, error_iq_p);
+    expect_function_call(__wrap_purple_debug_info);
+    expect_iq("configure", DL_NODE, "", "open", JABBER_IQ_RESULT, NULL);
+    expect_function_call(__wrap_purple_debug_info);
+    expect_function_call(__wrap_purple_debug_info);
+    expect_iq("publish", DL_NODE, "current", "open", JABBER_IQ_RESULT, NULL);
+    expect_function_call(__wrap_purple_debug_info);
+
+    lurch_util_pep_publish(&fake_js, publish_node_p);
+
+    xmlnode_free(error_iq_p);
+}
+
+/**
+ * Does not try to reconfigure the node a second time if the precondition is still not met afterwards, but publishes
+ * without options.
+ */
+static void test_lurch_util_pep_publish_reconfigure_failed(void ** state) {
+    (void) state;
+
+    JabberStream fake_js = {.next_id = 1}; // needed so an iq can be created
+    xmlnode * publish_node_p = xmlnode_from_str(
+        "<publish node='" DL_NODE "'>"
+          "<item id='current'><list xmlns='eu.siacs.conversations.axolotl'><device id='4223'/></list></item>"
+        "</publish>", -1);
+    xmlnode * error_iq_p = xmlnode_from_str(
+        "<iq type='error'><error type='cancel'>"
+          "<conflict xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/>"
+          "<precondition-not-met xmlns='http://jabber.org/protocol/pubsub#errors'/>"
+        "</error></iq>", -1);
+
+    expect_function_call(__wrap_purple_debug_info);
+    expect_iq("publish", DL_NODE, "current", "open", JABBER_IQ_ERROR, error_iq_p);
+    expect_function_call(__wrap_purple_debug_info);
+    expect_iq("configure", DL_NODE, "", "open", JABBER_IQ_ERROR, NULL);
+    expect_function_call(__wrap_purple_debug_info);
+    expect_function_call(__wrap_purple_debug_info);
+    expect_iq("publish", DL_NODE, "current", "open", JABBER_IQ_ERROR, error_iq_p);
+    expect_function_call(__wrap_purple_debug_info);
+    expect_function_call(__wrap_purple_debug_info);
+    expect_iq("publish", DL_NODE, "current", "", JABBER_IQ_RESULT, NULL);
+    expect_function_call(__wrap_purple_debug_info);
 
     lurch_util_pep_publish(&fake_js, publish_node_p);
 
@@ -291,7 +431,10 @@ int main(void) {
         cmocka_unit_test(test_lurch_util_fp_get_printable),
         cmocka_unit_test(test_lurch_util_fp_get_printable_invalid),
         cmocka_unit_test(test_lurch_util_pep_publish_result),
-        cmocka_unit_test(test_lurch_util_pep_publish_error)
+        cmocka_unit_test(test_lurch_util_pep_publish_error),
+        cmocka_unit_test(test_lurch_util_pep_publish_wo_options),
+        cmocka_unit_test(test_lurch_util_pep_publish_reconfigure),
+        cmocka_unit_test(test_lurch_util_pep_publish_reconfigure_failed)
     };
 
     return cmocka_run_group_tests_name("lurch_util", tests, NULL, NULL);
